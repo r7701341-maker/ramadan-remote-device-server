@@ -1,0 +1,10 @@
+*{box-sizing:border-box;font-family:system-ui,"Segoe UI",Tahoma,sans-serif}
+body{margin:0;background:#0b1e3a;color:#eef4ff}
+header{padding:24px;text-align:center;background:linear-gradient(135deg,#0b5ed7,#083a7a)}
+h1{margin:0 0 6px}.card{background:#12294d;border:1px solid #1f3f6e;border-radius:14px;padding:18px;margin:16px auto;max-width:860px}
+input,select{padding:10px;border-radius:8px;border:1px solid #2a4d80;background:#0d2142;color:#fff;margin:4px}
+button{padding:10px 16px;border:0;border-radius:8px;background:#0b5ed7;color:#fff;cursor:pointer;margin:4px}
+button:hover{background:#0a4fb5}.err{color:#ff9a9a}
+.device{border:1px solid #24497a;border-radius:10px;padding:12px;margin:10px 0;background:#0d2142}
+.online{color:#4ade80}.offline{color:#f87171}.code{font-size:28px;letter-spacing:4px;color:#ffd166}
+small{color:#a9bedd}table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px solid #24497a;text-align:right}

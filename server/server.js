@@ -1,0 +1,150 @@
+// سيرفر ربط إدارة الأجهزة عن بُعد — Node.js بدون أي مكتبات خارجية
+// التشغيل: ADMIN_PASSWORD=كلمة_سر_قوية node server/server.js
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 8787;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'change-me-now';
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
+const DASH_DIR = path.join(__dirname, '..', 'dashboard');
+
+let db = { devices: {}, pairings: {}, commands: [], alerts: [] };
+try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))); } catch (e) {}
+function save() { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); }
+const token = () => crypto.randomBytes(24).toString('hex');
+const code = () => String(crypto.randomInt(100000, 1000000));
+const now = () => new Date().toISOString();
+const COMMANDS = ['message', 'ring', 'lock', 'location', 'open_url', 'device_info', 'screenshot_request', 'stop_agent'];
+
+function send(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(body);
+}
+function body(req) {
+  return new Promise((resolve) => {
+    let d = '';
+    req.on('data', (c) => { d += c; if (d.length > 2e6) req.destroy(); });
+    req.on('end', () => { try { resolve(JSON.parse(d || '{}')); } catch (e) { resolve({}); } });
+  });
+}
+const isAdmin = (req) => (req.headers['x-admin-password'] || '') === ADMIN_PASSWORD;
+function deviceByToken(req) {
+  const t = (req.headers['authorization'] || '').replace('Bearer ', '');
+  return Object.values(db.devices).find((d) => d.token === t) || null;
+}
+function publicDevice(d) {
+  const { token: _t, ...rest } = d;
+  rest.online = Date.now() - new Date(d.lastSeen || 0).getTime() < 90000;
+  return rest;
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname;
+
+  // لوحة التحكم العربية
+  if (req.method === 'GET' && (p === '/' || p === '/index.html' || p === '/app.js' || p === '/style.css')) {
+    const file = p === '/' ? 'index.html' : p.slice(1);
+    const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
+    try {
+      const content = fs.readFileSync(path.join(DASH_DIR, file));
+      res.writeHead(200, { 'Content-Type': types[path.extname(file)] + '; charset=utf-8' });
+      return res.end(content);
+    } catch (e) { return send(res, 404, { error: 'غير موجود' }); }
+  }
+  if (p === '/api/health') return send(res, 200, { ok: true, time: now() });
+
+  // --- واجهات المدير (لوحة التحكم) ---
+  if (p.startsWith('/api/admin/')) {
+    if (!isAdmin(req)) return send(res, 401, { error: 'كلمة سر المدير غلط' });
+    if (req.method === 'GET' && p === '/api/admin/devices')
+      return send(res, 200, { devices: Object.values(db.devices).map(publicDevice), alerts: db.alerts.slice(-50).reverse() });
+    if (req.method === 'POST' && p === '/api/admin/pairing') {
+      const b = await body(req);
+      const c = code();
+      db.pairings[c] = { name: b.name || 'جهاز جديد', createdAt: now(), expiresAt: Date.now() + 15 * 60 * 1000, used: false };
+      save();
+      return send(res, 200, { code: c, expiresInMinutes: 15 });
+    }
+    if (req.method === 'POST' && p === '/api/admin/command') {
+      const b = await body(req);
+      const dev = db.devices[b.deviceId];
+      if (!dev) return send(res, 404, { error: 'الجهاز غير موجود' });
+      if (!COMMANDS.includes(b.type)) return send(res, 400, { error: 'أمر غير مدعوم', supported: COMMANDS });
+      const cmd = { id: token().slice(0, 12), deviceId: b.deviceId, type: b.type, payload: b.payload || {}, status: 'queued', createdAt: now(), result: null };
+      db.commands.push(cmd); save();
+      return send(res, 200, { command: cmd });
+    }
+    if (req.method === 'GET' && p === '/api/admin/commands')
+      return send(res, 200, { commands: db.commands.slice(-100).reverse() });
+    if (req.method === 'DELETE' && p.startsWith('/api/admin/devices/')) {
+      delete db.devices[p.split('/').pop()]; save();
+      return send(res, 200, { ok: true });
+    }
+    return send(res, 404, { error: 'مسار غير معروف' });
+  }
+
+  // --- واجهات تطبيق الجهاز (agent) ---
+  if (req.method === 'POST' && p === '/api/agent/register') {
+    const b = await body(req);
+    const pair = db.pairings[b.code];
+    if (!pair || pair.used || pair.expiresAt < Date.now())
+      return send(res, 400, { error: 'كود الربط غلط أو منتهي' });
+    if (b.consent !== true)
+      return send(res, 400, { error: 'لازم موافقة صاحب الجهاز الصريحة' });
+    pair.used = true;
+    const id = token().slice(0, 12);
+    db.devices[id] = {
+      id, token: token(), name: pair.name, model: b.model || '', android: b.android || '',
+      battery: null, storageFreeGb: null, location: null, consent: true,
+      registeredAt: now(), lastSeen: now(),
+    };
+    db.alerts.push({ at: now(), text: `تم ربط جهاز جديد: ${pair.name}` });
+    save();
+    return send(res, 200, { deviceId: id, deviceToken: db.devices[id].token });
+  }
+  if (p.startsWith('/api/agent/')) {
+    const dev = deviceByToken(req);
+    if (!dev) return send(res, 401, { error: 'توكن الجهاز غير صالح' });
+    if (req.method === 'POST' && p === '/api/agent/heartbeat') {
+      const b = await body(req);
+      dev.lastSeen = now();
+      if (b.battery != null) dev.battery = b.battery;
+      if (b.storageFreeGb != null) dev.storageFreeGb = b.storageFreeGb;
+      if (b.location) dev.location = b.location;
+      if (dev.battery != null && dev.battery <= 15)
+        db.alerts.push({ at: now(), text: `بطارية ${dev.name} منخفضة: ${dev.battery}%` });
+      save();
+      const pending = db.commands.filter((c) => c.deviceId === dev.id && c.status === 'queued');
+      pending.forEach((c) => { c.status = 'sent'; c.sentAt = now(); });
+      save();
+      return send(res, 200, { commands: pending.map(({ id, type, payload }) => ({ id, type, payload })) });
+    }
+    if (req.method === 'POST' && p === '/api/agent/result') {
+      const b = await body(req);
+      const cmd = db.commands.find((c) => c.id === b.commandId && c.deviceId === dev.id);
+      if (!cmd) return send(res, 404, { error: 'الأمر غير موجود' });
+      cmd.status = b.ok ? 'done' : 'failed';
+      cmd.result = b.result || null;
+      cmd.finishedAt = now();
+      dev.lastSeen = now();
+      save();
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && p === '/api/agent/revoke') {
+      // صاحب الجهاز سحب الموافقة من التطبيق نفسه
+      db.alerts.push({ at: now(), text: `سحب صاحب ${dev.name} الموافقة وتم فك الربط` });
+      delete db.devices[dev.id]; save();
+      return send(res, 200, { ok: true });
+    }
+  }
+  return send(res, 404, { error: 'غير موجود' });
+});
+
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`السيرفر شغال: http://localhost:${PORT}`));
+}
+module.exports = { server, COMMANDS };

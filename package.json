@@ -1,0 +1,1 @@
+{"description":"إدارة أجهزة أندرويد عن بُعد بالعربي بموافقة صاحب الجهاز","engines":{"node":">=18"},"name":"remote-device-app","scripts":{"start":"node server/server.js","test":"node tests/smoke.test.js"},"version":"1.0.0"}

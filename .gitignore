@@ -1,0 +1,6 @@
+.runtime/
+node_modules/
+server/data.json
+*.apk
+android/local.properties
+.env
