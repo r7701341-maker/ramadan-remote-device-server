@@ -30,7 +30,24 @@ function body(req) {
     req.on('end', () => { try { resolve(JSON.parse(d || '{}')); } catch (e) { resolve({}); } });
   });
 }
-const isAdmin = (req) => (req.headers['x-admin-password'] || '') === ADMIN_PASSWORD;
+// كلمة سر الأدمن: لو اتغيّرت من التطبيق بتتحفظ مشفّرة (scrypt) في بيانات السيرفر
+// وبتبقى هي المعتمدة؛ لو مفيش تغيير، كلمة سر البيئة هي اللي شغالة.
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return salt + ':' + crypto.scryptSync(pw, salt, 32).toString('hex');
+}
+function verifyPassword(pw, stored) {
+  const [salt, hash] = String(stored).split(':');
+  if (!salt || !hash) return false;
+  const calc = crypto.scryptSync(pw, salt, 32);
+  const orig = Buffer.from(hash, 'hex');
+  return calc.length === orig.length && crypto.timingSafeEqual(calc, orig);
+}
+const isAdmin = (req) => {
+  const given = req.headers['x-admin-password'] || '';
+  if (db.adminPasswordHash) return verifyPassword(given, db.adminPasswordHash);
+  return given === ADMIN_PASSWORD;
+};
 function deviceByToken(req) {
   const t = (req.headers['authorization'] || '').replace('Bearer ', '');
   return Object.values(db.devices).find((d) => d.token === t) || null;
@@ -60,6 +77,14 @@ const server = http.createServer(async (req, res) => {
   // --- واجهات المدير (لوحة التحكم) ---
   if (p.startsWith('/api/admin/')) {
     if (!isAdmin(req)) return send(res, 401, { error: 'كلمة سر المدير غلط' });
+    if (req.method === 'POST' && p === '/api/admin/change-password') {
+      const b = await body(req);
+      const np = String(b.newPassword || '');
+      if (np.length < 6) return send(res, 400, { error: 'كلمة السر الجديدة لازم تكون 6 حروف أو أرقام على الأقل' });
+      db.adminPasswordHash = hashPassword(np);
+      save();
+      return send(res, 200, { ok: true, message: 'اتغيّرت كلمة السر، الجديدة هي اللي شغالة من دلوقتي' });
+    }
     if (req.method === 'GET' && p === '/api/admin/devices')
       return send(res, 200, { devices: Object.values(db.devices).map(publicDevice), alerts: db.alerts.slice(-50).reverse() });
     if (req.method === 'POST' && p === '/api/admin/pairing') {
