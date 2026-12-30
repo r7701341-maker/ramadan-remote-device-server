@@ -19,9 +19,11 @@ const now = () => new Date().toISOString();
 const COMMANDS = ['message', 'ring', 'lock', 'location', 'open_url', 'device_info', 'screenshot_request', 'stop_agent',
   'screenshot', 'screen_start', 'screen_stop', 'tap', 'swipe', 'global_action', 'list_apps', 'open_app',
   'file_list', 'file_download', 'file_receive', 'reboot',
-  'camera_photo', 'mic_record', 'contacts', 'sms_list', 'call_log', 'notifications'];
+  'camera_photo', 'mic_record', 'contacts', 'sms_list', 'call_log', 'notifications',
+  'camera_stream_start', 'camera_stream_stop', 'mic_stream_start', 'mic_stream_stop', 'type_text'];
 // فريمات الشاشة والملفات المنقولة: في الذاكرة (مؤقتة، حدود حجم صريحة)
-const frames = {}; // deviceId -> {dataBase64,width,height,at}
+const frames = {}; // 'deviceId:kind' -> {dataBase64,width,height,at,kind}
+const audioChunks = {}; // deviceId -> [{seq,dataBase64,at}] بث ميكرفون مباشر (PCM)
 const files = {}; // fileId -> {id,name,dataBase64,from,to,at,size}
 const MAX_FILE_B64 = 12 * 1024 * 1024; // ~9MB ملف فعلي
 
@@ -132,9 +134,15 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/admin/commands')
       return send(res, 200, { commands: db.commands.slice(-100).reverse() });
     if (req.method === 'GET' && p === '/api/admin/frame') {
-      const f = frames[url.searchParams.get('deviceId')];
+      const kind = url.searchParams.get('kind') || 'screen';
+      const f = frames[url.searchParams.get('deviceId') + ':' + kind];
       if (!f) return send(res, 404, { error: 'لا توجد لقطة بعد — فعّل رؤية الشاشة على الجهاز واطلب لقطة أو بثًا' });
       return send(res, 200, f);
+    }
+    if (req.method === 'GET' && p === '/api/admin/audio') {
+      const after = Number(url.searchParams.get('after') || 0);
+      const list = (audioChunks[url.searchParams.get('deviceId')] || []).filter((c) => c.seq > after);
+      return send(res, 200, { chunks: list.slice(-20), sampleRate: 16000 });
     }
     if (req.method === 'GET' && p === '/api/admin/files')
       return send(res, 200, { files: Object.values(files).map(({ dataBase64, ...r }) => r).reverse() });
@@ -221,8 +229,18 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/agent/frame') {
       const b = await body(req);
       if (!b.dataBase64) return send(res, 400, { error: 'لا يوجد فريم' });
-      frames[dev.id] = { dataBase64: b.dataBase64, width: b.width || 0, height: b.height || 0,
-        screenWidth: b.screenWidth || b.width || 0, screenHeight: b.screenHeight || b.height || 0, at: now() };
+      const kind = b.kind === 'camera' ? 'camera' : 'screen';
+      frames[dev.id + ':' + kind] = { dataBase64: b.dataBase64, width: b.width || 0, height: b.height || 0,
+        screenWidth: b.screenWidth || b.width || 0, screenHeight: b.screenHeight || b.height || 0, kind, at: now() };
+      dev.lastSeen = now();
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && p === '/api/agent/audio') {
+      const b = await body(req);
+      if (!b.dataBase64) return send(res, 400, { error: 'لا يوجد صوت' });
+      if (!audioChunks[dev.id]) audioChunks[dev.id] = [];
+      audioChunks[dev.id].push({ seq: Number(b.seq || Date.now()), dataBase64: b.dataBase64, at: now() });
+      audioChunks[dev.id] = audioChunks[dev.id].slice(-40);
       dev.lastSeen = now();
       return send(res, 200, { ok: true });
     }
