@@ -10,7 +10,7 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'change-me-now';
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const DASH_DIR = path.join(__dirname, '..', 'dashboard');
 
-let db = { devices: {}, pairings: {}, commands: [], alerts: [] };
+let db = { devices: {}, pairings: {}, commands: [], alerts: [], notifications: {} };
 try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))); } catch (e) {}
 function save() { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); }
 const token = () => crypto.randomBytes(24).toString('hex');
@@ -18,7 +18,8 @@ const code = () => String(crypto.randomInt(100000, 1000000));
 const now = () => new Date().toISOString();
 const COMMANDS = ['message', 'ring', 'lock', 'location', 'open_url', 'device_info', 'screenshot_request', 'stop_agent',
   'screenshot', 'screen_start', 'screen_stop', 'tap', 'swipe', 'global_action', 'list_apps', 'open_app',
-  'file_list', 'file_download', 'file_receive', 'reboot'];
+  'file_list', 'file_download', 'file_receive', 'reboot',
+  'camera_photo', 'mic_record', 'contacts', 'sms_list', 'call_log', 'notifications'];
 // فريمات الشاشة والملفات المنقولة: في الذاكرة (مؤقتة، حدود حجم صريحة)
 const frames = {}; // deviceId -> {dataBase64,width,height,at}
 const files = {}; // fileId -> {id,name,dataBase64,from,to,at,size}
@@ -125,7 +126,7 @@ const server = http.createServer(async (req, res) => {
       if (!dev) return send(res, 404, { error: 'الجهاز غير موجود' });
       if (!COMMANDS.includes(b.type)) return send(res, 400, { error: 'أمر غير مدعوم', supported: COMMANDS });
       const cmd = { id: token().slice(0, 12), deviceId: b.deviceId, type: b.type, payload: b.payload || {}, status: 'queued', createdAt: now(), result: null };
-      db.commands.push(cmd); save();
+      db.commands.push(cmd); db.commands = db.commands.slice(-200); save();
       return send(res, 200, { command: cmd });
     }
     if (req.method === 'GET' && p === '/api/admin/commands')
@@ -158,6 +159,10 @@ const server = http.createServer(async (req, res) => {
         payload: { fileId: id, name: files[id].name }, status: 'queued', createdAt: now(), result: null };
       db.commands.push(cmd); save();
       return send(res, 200, { ok: true, fileId: id, command: cmd });
+    }
+    if (req.method === 'GET' && p === '/api/admin/notifications') {
+      const list = db.notifications[url.searchParams.get('deviceId')] || [];
+      return send(res, 200, { notifications: list.slice(-100).reverse() });
     }
     if (req.method === 'DELETE' && p.startsWith('/api/admin/devices/')) {
       delete db.devices[p.split('/').pop()]; save();
@@ -237,6 +242,17 @@ const server = http.createServer(async (req, res) => {
       const buf = Buffer.from(f.dataBase64, 'base64');
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length });
       return res.end(buf);
+    }
+    if (req.method === 'POST' && p === '/api/agent/notification') {
+      const b = await body(req);
+      if (!db.notifications[dev.id]) db.notifications[dev.id] = [];
+      db.notifications[dev.id].push({
+        app: String(b.app || '').slice(0, 100), title: String(b.title || '').slice(0, 200),
+        text: String(b.text || '').slice(0, 500), at: b.at || now(),
+      });
+      db.notifications[dev.id] = db.notifications[dev.id].slice(-100);
+      dev.lastSeen = now(); save();
+      return send(res, 200, { ok: true });
     }
     if (req.method === 'POST' && p === '/api/agent/revoke') {
       // صاحب الجهاز سحب الموافقة من التطبيق نفسه
