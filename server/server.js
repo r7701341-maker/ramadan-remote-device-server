@@ -80,6 +80,24 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === '/api/health') return send(res, 200, { ok: true, time: now() });
 
+  // --- تعيين كلمة سر الإدارة أول مرة (من صاحب البرنامج نفسه) ---
+  // الباب ده مفتوح بس لو لسه ما اتعينتش كلمة سر من صاحب البرنامج.
+  // أول تعيين بيقفله نهائيًا، وبعدها التغيير بكلمة السر الحالية بس.
+  // لحد ما يتعيّن، الدخول الحالي يفضل شغال زي ما هو.
+  if (req.method === 'GET' && p === '/api/setup/status')
+    return send(res, 200, { needsSetup: !db.passwordSetByOwner });
+  if (req.method === 'POST' && p === '/api/setup/password') {
+    if (db.passwordSetByOwner)
+      return send(res, 403, { error: 'كلمة السر اتعيّنت قبل كده، التغيير من الإعدادات بكلمة السر الحالية' });
+    const b = await body(req);
+    const np = String(b.newPassword || '');
+    if (np.length < 6) return send(res, 400, { error: 'كلمة السر لازم تكون 6 حروف أو أرقام على الأقل' });
+    db.adminPasswordHash = hashPassword(np);
+    db.passwordSetByOwner = true;
+    save();
+    return send(res, 200, { ok: true, message: 'اتعيّنت كلمة سرك، هي دي المعتمدة من دلوقتي' });
+  }
+
   // --- واجهات المدير (لوحة التحكم) ---
   if (p.startsWith('/api/admin/')) {
     if (!isAdmin(req)) return send(res, 401, { error: 'كلمة سر المدير غلط' });
@@ -88,6 +106,7 @@ const server = http.createServer(async (req, res) => {
       const np = String(b.newPassword || '');
       if (np.length < 6) return send(res, 400, { error: 'كلمة السر الجديدة لازم تكون 6 حروف أو أرقام على الأقل' });
       db.adminPasswordHash = hashPassword(np);
+      db.passwordSetByOwner = true;
       save();
       return send(res, 200, { ok: true, message: 'اتغيّرت كلمة السر، الجديدة هي اللي شغالة من دلوقتي' });
     }
