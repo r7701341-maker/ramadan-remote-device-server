@@ -16,7 +16,13 @@ function save() { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); }
 const token = () => crypto.randomBytes(24).toString('hex');
 const code = () => String(crypto.randomInt(100000, 1000000));
 const now = () => new Date().toISOString();
-const COMMANDS = ['message', 'ring', 'lock', 'location', 'open_url', 'device_info', 'screenshot_request', 'stop_agent'];
+const COMMANDS = ['message', 'ring', 'lock', 'location', 'open_url', 'device_info', 'screenshot_request', 'stop_agent',
+  'screenshot', 'screen_start', 'screen_stop', 'tap', 'swipe', 'global_action', 'list_apps', 'open_app',
+  'file_list', 'file_download', 'file_receive', 'reboot'];
+// فريمات الشاشة والملفات المنقولة: في الذاكرة (مؤقتة، حدود حجم صريحة)
+const frames = {}; // deviceId -> {dataBase64,width,height,at}
+const files = {}; // fileId -> {id,name,dataBase64,from,to,at,size}
+const MAX_FILE_B64 = 12 * 1024 * 1024; // ~9MB ملف فعلي
 
 function send(res, status, obj) {
   const body = JSON.stringify(obj);
@@ -26,7 +32,7 @@ function send(res, status, obj) {
 function body(req) {
   return new Promise((resolve) => {
     let d = '';
-    req.on('data', (c) => { d += c; if (d.length > 2e6) req.destroy(); });
+    req.on('data', (c) => { d += c; if (d.length > 16e6) req.destroy(); });
     req.on('end', () => { try { resolve(JSON.parse(d || '{}')); } catch (e) { resolve({}); } });
   });
 }
@@ -105,6 +111,35 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && p === '/api/admin/commands')
       return send(res, 200, { commands: db.commands.slice(-100).reverse() });
+    if (req.method === 'GET' && p === '/api/admin/frame') {
+      const f = frames[url.searchParams.get('deviceId')];
+      if (!f) return send(res, 404, { error: 'لا توجد لقطة بعد — فعّل رؤية الشاشة على الجهاز واطلب لقطة أو بثًا' });
+      return send(res, 200, f);
+    }
+    if (req.method === 'GET' && p === '/api/admin/files')
+      return send(res, 200, { files: Object.values(files).map(({ dataBase64, ...r }) => r).reverse() });
+    if (req.method === 'GET' && p.startsWith('/api/admin/file/')) {
+      const f = files[p.split('/').pop()];
+      if (!f) return send(res, 404, { error: 'الملف غير موجود أو انتهت جلسته' });
+      const buf = Buffer.from(f.dataBase64, 'base64');
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length,
+        'Content-Disposition': `attachment; filename="${encodeURIComponent(f.name)}"` });
+      return res.end(buf);
+    }
+    if (req.method === 'POST' && p === '/api/admin/file-upload') {
+      const b = await body(req);
+      const dev = db.devices[b.deviceId];
+      if (!dev) return send(res, 404, { error: 'الجهاز غير موجود' });
+      if (!b.name || !b.dataBase64) return send(res, 400, { error: 'اسم الملف ومحتواه مطلوبان' });
+      if (b.dataBase64.length > MAX_FILE_B64) return send(res, 413, { error: 'الملف أكبر من الحد المسموح (حوالي 9 ميجا)' });
+      const id = token().slice(0, 12);
+      files[id] = { id, name: String(b.name).slice(0, 200), dataBase64: b.dataBase64,
+        from: 'admin', to: b.deviceId, at: now(), size: Math.floor(b.dataBase64.length * 3 / 4) };
+      const cmd = { id: token().slice(0, 12), deviceId: b.deviceId, type: 'file_receive',
+        payload: { fileId: id, name: files[id].name }, status: 'queued', createdAt: now(), result: null };
+      db.commands.push(cmd); save();
+      return send(res, 200, { ok: true, fileId: id, command: cmd });
+    }
     if (req.method === 'DELETE' && p.startsWith('/api/admin/devices/')) {
       delete db.devices[p.split('/').pop()]; save();
       return send(res, 200, { ok: true });
@@ -158,6 +193,31 @@ const server = http.createServer(async (req, res) => {
       dev.lastSeen = now();
       save();
       return send(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && p === '/api/agent/frame') {
+      const b = await body(req);
+      if (!b.dataBase64) return send(res, 400, { error: 'لا يوجد فريم' });
+      frames[dev.id] = { dataBase64: b.dataBase64, width: b.width || 0, height: b.height || 0,
+        screenWidth: b.screenWidth || b.width || 0, screenHeight: b.screenHeight || b.height || 0, at: now() };
+      dev.lastSeen = now();
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && p === '/api/agent/file') {
+      const b = await body(req);
+      if (!b.name || !b.dataBase64) return send(res, 400, { error: 'اسم الملف ومحتواه مطلوبان' });
+      if (b.dataBase64.length > MAX_FILE_B64) return send(res, 413, { error: 'الملف أكبر من الحد المسموح (حوالي 9 ميجا)' });
+      const id = token().slice(0, 12);
+      files[id] = { id, name: String(b.name).slice(0, 200), dataBase64: b.dataBase64,
+        from: dev.id, to: 'admin', at: now(), size: Math.floor(b.dataBase64.length * 3 / 4) };
+      dev.lastSeen = now();
+      return send(res, 200, { ok: true, fileId: id });
+    }
+    if (req.method === 'GET' && p.startsWith('/api/agent/file/')) {
+      const f = files[p.split('/').pop()];
+      if (!f || f.to !== dev.id) return send(res, 404, { error: 'الملف غير موجود لهذا الجهاز' });
+      const buf = Buffer.from(f.dataBase64, 'base64');
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length });
+      return res.end(buf);
     }
     if (req.method === 'POST' && p === '/api/agent/revoke') {
       // صاحب الجهاز سحب الموافقة من التطبيق نفسه
